@@ -1,4 +1,4 @@
-﻿# MusicSkin helper — tiny local server the wallpaper talks to (http://localhost:47800)
+# MusicSkin helper — tiny local server the wallpaper talks to (http://localhost:47800)
 # Gives the wallpaper what Wallpaper Engine can't: media controls, shuffle, seek, volume,
 # opening songs on Spotify / YouTube Music / SoundCloud…, YouTube music-video lookup and a search box.
 # Listens on localhost only. Run hidden via start-helper.vbs.
@@ -198,6 +198,112 @@ $Ffmpeg = Find-Tool ffmpeg
 $Converting = @{}
 $Ytdlp = Find-Tool yt-dlp
 $MvJobs = @{}; $SubJobs = @{}
+# The video tools may arrive while the helper is already running (they download in the background after
+# installing): look for them again now and then, so videos start working without restarting anything.
+$ToolCheckAt = [DateTime]::MinValue
+function Update-Tools {
+  if ($script:Ytdlp -and $script:Ffmpeg) { return }
+  if (((Get-Date) - $script:ToolCheckAt).TotalSeconds -lt 8) { return }
+  $script:ToolCheckAt = Get-Date
+  if (-not $script:Ytdlp) { $script:Ytdlp = Find-Tool yt-dlp }
+  if (-not $script:Ffmpeg) { $script:Ffmpeg = Find-Tool ffmpeg }
+}
+# Missing tools → fetch them in the background (hidden window, its own lock so it never runs twice)
+$SetupState = Join-Path $env:LOCALAPPDATA 'MusicSkin\setup.json'
+$SetupJob = Join-Path $Root 'setup-tools.ps1'
+if ((-not $Ytdlp -or -not $Ffmpeg) -and (Test-Path -LiteralPath $SetupJob)) {
+  Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$SetupJob`"") -WindowStyle Hidden
+}
+# progress of that background download, for the little bar on the wallpaper (only while it matters)
+function Get-SetupState {
+  try {
+    if (-not (Test-Path -LiteralPath $SetupState)) { return $null }
+    $s = Get-Content -LiteralPath $SetupState -Raw -Encoding UTF8 | ConvertFrom-Json
+    $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$s.t
+    if ($s.stage -eq 'done' -and $age -gt 90) { return $null }
+    if ($s.stage -eq 'error' -and $age -gt 600) { return $null }
+    if ($s.stage -notin @('done', 'error') -and $age -gt 900) { return $null }   # a download that died long ago
+    return @{ stage = "$($s.stage)"; pct = [int]$s.pct; msg = "$($s.msg)" }
+  } catch { return $null }
+}
+
+# ── monitors: which wallpaper each one shows, so one monitor's panel can change the other ──
+$WeExe = Join-Path $WeRoot 'wallpaper64.exe'; if (-not (Test-Path -LiteralPath $WeExe)) { $WeExe = Join-Path $WeRoot 'wallpaper32.exe' }
+function Get-WeSelection {
+  # Wallpaper Engine keeps the wallpaper of each monitor ("Monitor0", "Monitor1"…) in its config.json
+  # (read with a pattern, not a full JSON parse: Windows PowerShell's parser takes seconds even on this small file)
+  $sel = @{}
+  try {
+    $t = [IO.File]::ReadAllText((Join-Path $WeRoot 'config.json'))
+    $blk = [regex]::Match($t, '"selectedwallpapers"\s*:\s*\{(.*?)\}\s*\}', 'Singleline')
+    if ($blk.Success) {
+      foreach ($m in [regex]::Matches($blk.Groups[1].Value, '"Monitor(\d+)"\s*:\s*\{[^}]*?"file"\s*:\s*"((?:[^"\\]|\\.)*)"')) {
+        $sel[[int]$m.Groups[1].Value] = $m.Groups[2].Value -replace '\\/', '/' -replace '\\\\', '\'
+      }
+    }
+  } catch {}
+  return $sel
+}
+function Get-WallTitle($file) {
+  if (-not $file) { return '' }
+  try {
+    $dir = Split-Path -Parent ($file -replace '/', '\')
+    $pj = Join-Path $dir 'project.json'
+    if (Test-Path -LiteralPath $pj) { $t = "$((Get-Content -LiteralPath $pj -Raw -Encoding UTF8 | ConvertFrom-Json).title)"; if ($t) { return $t } }
+  } catch {}
+  return [IO.Path]::GetFileNameWithoutExtension($file)
+}
+function Get-Monitors($q) {
+  $scr = [Windows.Forms.Screen]::AllScreens
+  $sel = Get-WeSelection
+  $list = @()
+  for ($i = 0; $i -lt $scr.Count; $i++) {
+    $b = $scr[$i].Bounds; $t = Get-WallTitle $sel[$i]
+    $list += @{ i = $i; w = $b.Width; h = $b.Height; x = $b.X; y = $b.Y; primary = [bool]$scr[$i].Primary; title = $t; skin = ($t -like 'Music Desktop Skin*') }
+  }
+  # which one is asking: the wallpaper sends where its window sits (Wallpaper Engine places it on its monitor)
+  $me = -1
+  try {
+    $x = [double]$q['x']; $y = [double]$q['y']; $w = [double]$q['w']; $h = [double]$q['h']; $dpr = [double]$q['dpr']; if ($dpr -le 0) { $dpr = 1 }
+    foreach ($k in @(1, $dpr, (1 / $dpr))) {
+      $cx = ($x + $w / 2) * $k; $cy = ($y + $h / 2) * $k
+      foreach ($m in $list) { if ($cx -ge $m.x -and $cx -lt $m.x + $m.w -and $cy -ge $m.y -and $cy -lt $m.y + $m.h) { $me = $m.i; break } }
+      if ($me -ge 0) { break }
+    }
+    if ($me -lt 0) { foreach ($m in $list) { if ([math]::Abs($m.w - $w * $dpr) -lt 4 -and [math]::Abs($m.h - $h * $dpr) -lt 4) { $me = $m.i; break } } }
+  } catch {}
+  return @{ ok = $true; me = $me; list = $list; we = [bool](Test-Path -LiteralPath $WeExe) }
+}
+function Find-SkinProject {
+  # this skin's own folder (Workshop copy or the creator's project): prefer the one already on a monitor
+  $cands = @()
+  foreach ($root in @($WsRoot, (Join-Path $WeRoot 'projects\myprojects'))) {
+    if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+    foreach ($d in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
+      $pj = Join-Path $d.FullName 'project.json'
+      if (-not (Test-Path -LiteralPath $pj)) { continue }
+      try { if ("$((Get-Content -LiteralPath $pj -Raw -Encoding UTF8 | ConvertFrom-Json).title)" -like 'Music Desktop Skin*') { $cands += $pj } } catch {}
+    }
+  }
+  $used = (Get-WeSelection).Values | ForEach-Object { ($_ -replace '/', '\').ToLower() }
+  foreach ($pj in $cands) { $dir = (Split-Path -Parent $pj).ToLower(); if ($used | Where-Object { $_.StartsWith($dir) }) { return $pj } }
+  return ($cands | Select-Object -First 1)
+}
+function Set-MonitorWall($q) {
+  # puts a wallpaper on one monitor through Wallpaper Engine's own command line (same as picking it in its app)
+  $m = "$($q['m'])"
+  if ($m -notmatch '^\d$') { return @{ ok = $false; error = 'monitor' } }
+  if (-not (Test-Path -LiteralPath $WeExe)) { return @{ ok = $false; error = 'no-we' } }
+  if ("$($q['skin'])" -eq '1') { $pj = Find-SkinProject }
+  else {
+    $id = "$($q['id'])"; if ($id -notmatch '^[\w.-]+$') { return @{ ok = $false; error = 'id' } }
+    $baseDir = if ($q['base'] -eq 'ws') { $WsRoot } else { Join-Path $WeRoot 'projects\myprojects' }
+    $pj = Join-Path (Join-Path $baseDir $id) 'project.json'
+  }
+  if (-not $pj -or -not (Test-Path -LiteralPath $pj) -or -not (Test-Allowed $pj)) { return @{ ok = $false; error = 'not-found' } }
+  Start-Process -FilePath $WeExe -ArgumentList @('-control', 'openWallpaper', '-file', "`"$pj`"", '-monitor', $m) -WindowStyle Hidden
+  return @{ ok = $true; monitor = [int]$m; title = (Get-WallTitle $pj) }
+}
 function Start-Webm($src, $dst, [int]$maxW = 1920) {
   $cur = $Converting[$dst]
   if ($cur -and -not $cur.HasExited) { return }
@@ -209,6 +315,7 @@ function Start-Webm($src, $dst, [int]$maxW = 1920) {
   try { $p.PriorityClass = 'BelowNormal' } catch {}
   $Converting[$dst] = $p
 }
+$WallMeta = @{}
 function Get-Wallpapers {
   $out = @()
   $dirs = @()
@@ -218,12 +325,18 @@ function Get-Wallpapers {
   foreach ($d in $dirs) {
     $pj = Join-Path $d.FullName 'project.json'
     if (-not (Test-Path $pj)) { continue }
-    try { $j = Get-Content $pj -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
+    # parsed project.json kept in memory until the file changes (re-reading 30 of them made the list slow)
+    $stamp = (Get-Item -LiteralPath $pj).LastWriteTimeUtc.Ticks
+    $hit = $WallMeta[$pj]
+    if ($hit -and $hit.S -eq $stamp) { $j = $hit.J } else { try { $j = [IO.File]::ReadAllText($pj) | ConvertFrom-Json; $WallMeta[$pj] = @{ S = $stamp; J = $j } } catch { continue } }
     if ("$($j.title)" -like 'Music Desktop Skin*') { continue }   # don't list this skin inside itself
     $type = "$($j.type)".ToLower()
-    if ($type -eq 'scene') { continue }   # .pkg scenes only have a tiny 256x256 preview (pixelated if stretched)
+    # .pkg scenes can't play inside this web wallpaper (only their tiny preview), but Wallpaper Engine itself
+    # can show them on another monitor: list them, marked, and the panel offers them only for that
     $prev = if ($j.preview) { Join-Path $d.FullName $j.preview } else { '' }
     $file = if ($j.file) { Join-Path $d.FullName $j.file } else { '' }
+    # a scene's scene.json lives packed inside scene.pkg: the .pkg is what has to be there
+    if ($type -eq 'scene' -and $file -and -not (Test-Path -LiteralPath $file)) { $pkg = Join-Path $d.FullName 'scene.pkg'; if (Test-Path -LiteralPath $pkg) { $file = $pkg } }
     if (-not $file -or -not (Test-Path -LiteralPath $file)) { continue }
     $base = if ($d.FullName.StartsWith($WsRoot, [StringComparison]::OrdinalIgnoreCase) -and $WsRoot) { 'ws' } else { 'my' }
     $rel = { param($f) if ($f) { $f.Substring($d.FullName.Length + 1).Replace('\', '/') } else { '' } }
@@ -245,14 +358,19 @@ function Test-Allowed($p) {
   return $false
 }
 $Mime = @{ '.mp4' = 'video/mp4'; '.webm' = 'video/webm'; '.jpg' = 'image/jpeg'; '.jpeg' = 'image/jpeg'; '.png' = 'image/png'; '.gif' = 'image/gif'; '.html' = 'text/html; charset=utf-8'; '.js' = 'text/javascript'; '.css' = 'text/css'; '.json' = 'application/json' }
-function Send-File($ctx, $p) {
-  $res = $ctx.Response
-  if (-not (Test-Allowed $p) -or -not (Test-Path -LiteralPath $p)) { Send $ctx 404 'text/plain' ([Text.Encoding]::UTF8.GetBytes('not found')); return }
-  $fs = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')
+# Files (wallpaper videos, previews) go out on their own threads. Wallpaper Engine reads a video slowly, at
+# playback speed: done on the main loop, every other answer (controls, the wallpaper list, the monitors…) had to
+# wait behind it — with two monitors playing videos, long enough for the panel to give up and show nothing.
+$FilePool = [RunspaceFactory]::CreateRunspacePool(1, 8); $FilePool.Open()
+$FileJobs = New-Object System.Collections.ArrayList
+$FileWorker = {
+  param($ctx, $p, $mime)
+  $res = $ctx.Response; $fs = $null
   try {
+    $fs = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite')
     $len = $fs.Length; $start = 0; $end = $len - 1
     $ext = [IO.Path]::GetExtension($p).ToLower()
-    $res.ContentType = if ($Mime[$ext]) { $Mime[$ext] } else { 'application/octet-stream' }
+    $res.ContentType = if ($mime[$ext]) { $mime[$ext] } else { 'application/octet-stream' }
     $res.AddHeader('Access-Control-Allow-Origin', '*'); $res.AddHeader('Accept-Ranges', 'bytes')
     $range = $ctx.Request.Headers['Range']
     if (-not $range -and $len -gt 2097152 -and $res.ContentType -like 'video/*') { $range = 'bytes=0-' }
@@ -260,8 +378,7 @@ function Send-File($ctx, $p) {
       if ($matches[1]) { $start = [long]$matches[1] }
       if ($matches[2]) { $end = [long]$matches[2] }
       if ($end -ge $len) { $end = $len - 1 }
-      # serve big files in ≤2 MB slices so this single-threaded server never blocks for long
-      if ($end - $start + 1 -gt 2097152) { $end = $start + 2097151 }
+      if ($end - $start + 1 -gt 4194304) { $end = $start + 4194303 }   # at most 4 MB per answer: the player asks for more
       $res.StatusCode = 206
       $res.AddHeader('Content-Range', "bytes $start-$end/$len")
     }
@@ -273,9 +390,19 @@ function Send-File($ctx, $p) {
       $n = $fs.Read($buf, 0, [int][math]::Min($buf.Length, $count)); if ($n -le 0) { break }
       $res.OutputStream.Write($buf, 0, $n); $count -= $n
     }
-  } catch {} finally { $fs.Close(); try { $res.OutputStream.Close() } catch {} }
+  } catch {} finally { if ($fs) { $fs.Close() }; try { $res.OutputStream.Close() } catch {} }
 }
-
+function Send-File($ctx, $p) {
+  if (-not (Test-Allowed $p) -or -not (Test-Path -LiteralPath $p)) { Send $ctx 404 'text/plain' ([Text.Encoding]::UTF8.GetBytes('not found')); return }
+  # tidy up threads that already finished
+  for ($i = $FileJobs.Count - 1; $i -ge 0; $i--) {
+    $j = $FileJobs[$i]
+    if ($j.H.IsCompleted) { try { $null = $j.P.EndInvoke($j.H) } catch {}; $j.P.Dispose(); $FileJobs.RemoveAt($i) }
+  }
+  $ps = [PowerShell]::Create(); $ps.RunspacePool = $FilePool
+  $null = $ps.AddScript($FileWorker).AddArgument($ctx).AddArgument($p).AddArgument($Mime)
+  $null = $FileJobs.Add(@{ P = $ps; H = $ps.BeginInvoke() })
+}
 function Show-Prompt($title, $initial) {
   $f = New-Object Windows.Forms.Form
   $f.FormBorderStyle = 'None'; $f.StartPosition = 'Manual'; $f.TopMost = $true; $f.ShowInTaskbar = $false
@@ -334,8 +461,11 @@ while ($listener.IsListening) {
     $req = $ctx.Request
     if ($req.HttpMethod -eq 'OPTIONS') { Send $ctx 204 'text/plain' ([byte[]]@()); continue }
     $q = Parse-Query $req.Url.Query
+    Update-Tools
     switch ($req.Url.AbsolutePath) {
-      '/status' { SendJson $ctx (Get-Status) }
+      '/status' { $st = Get-Status; $su = Get-SetupState; if ($su) { $st.setup = $su }; SendJson $ctx $st }
+      '/monitors' { SendJson $ctx (Get-Monitors $q) }
+      '/setwall' { SendJson $ctx (Set-MonitorWall $q) }
       '/cmd'    { SendJson $ctx (Invoke-Cmd $q['a'] $q) }
       '/open'   { SendJson $ctx (Open-Url $q['url']) }
       '/yt'     { SendJson $ctx (Search-YouTube $q['q']) }
@@ -403,7 +533,13 @@ while ($listener.IsListening) {
           }
         }
       }
-      '/diag'   { if ($q['d']) { $script:Diag = "$($q['d'])" }; Send $ctx 200 'application/json; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($(if ($script:Diag) { $script:Diag } else { '{}' }))) }
+      '/diag'   {
+        # one report per wallpaper copy (one per monitor), so two monitors don't overwrite each other
+        if (-not $script:Diags) { $script:Diags = @{} }
+        if ($q['d']) { $mon = "$($q['mon'])"; if ($mon -notmatch '^[\w.-]{1,40}$') { $mon = 'm' }; $script:Diag = "$($q['d'])"; $script:Diags[$mon] = $script:Diag }
+        $body = if ($q['all'] -eq '1') { '{' + (($script:Diags.Keys | ForEach-Object { '"' + $_ + '":' + $script:Diags[$_] }) -join ',') + '}' } elseif ($script:Diag) { $script:Diag } else { '{}' }
+        Send $ctx 200 'application/json; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($body))
+      }
       '/prepare' {
         # make the high-quality WebM copy of one video wallpaper (only the one the person picked)
         $id = "$($q['id'])"; $ok = $false

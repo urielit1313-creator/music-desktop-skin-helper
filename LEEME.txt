@@ -10,10 +10,12 @@ Con el ayudante tienes:
   - Letras en vivo, sincronizadas con la cancion.
   - El video oficial de la cancion de fondo, en HD.
   - Tu lista de canciones (pica una y suena en Spotify).
-  - Controles: pausa, siguiente, volumen y buscador.
+  - Controles: pausa, siguiente, repetir, volumen y buscador.
+  - Con 2 monitores: desde el boton "Fondo" eliges lo que
+    sale en cada monitor.
 
 ------------------------------------------------------------
-COMO INSTALARLO (1 minuto, solo una vez)
+COMO INSTALARLO (segundos, solo una vez)
 ------------------------------------------------------------
 1. Si estas leyendo esto dentro del zip sin extraer:
    cierra, clic derecho a MusicSkinHelper.zip >
@@ -23,7 +25,9 @@ COMO INSTALARLO (1 minuto, solo una vez)
    Si sale "Windows protegio su PC":
    "Mas informacion" > "Ejecutar de todas formas".
    (Sale porque el instalador es nuevo y no esta firmado.)
-3. Espera a que la ventana diga LISTO.
+3. En segundos dice LISTO y ya funcionan letras, lista y
+   controles. Los videos HD se descargan solos en segundo
+   plano (1 o 2 minutos): veras el avance arriba de tu fondo.
 4. Abre Spotify (la app para PC) y pon musica.
 
 Luego puedes borrar el zip y esta carpeta: el ayudante
@@ -34,9 +38,12 @@ QUE SE INSTALA
 ------------------------------------------------------------
   - El ayudante (en %LOCALAPPDATA%\MusicSkin\helper)
   - yt-dlp: busca el video oficial de cada cancion en HD.
-  - FFmpeg: deja los videos nitidos y sin franjas negras.
-  yt-dlp y FFmpeg son programas gratuitos y conocidos; se
-  instalan con "winget", el instalador oficial de Windows.
+    (23 MB, desde su pagina oficial en GitHub)
+  - FFmpeg: imagen nitida y sin franjas negras.
+    (version ligera, desde gyan.dev, la pagina oficial de
+    FFmpeg para Windows)
+  Los dos quedan en %LOCALAPPDATA%\MusicSkin\bin
+  Si ya los tenias instalados, se usan esos.
 
 Todo funciona en tu PC. No se envian tus datos a ningun lado.
 El codigo esta abierto en:
@@ -49,8 +56,8 @@ SI ALGO NO FUNCIONA
     (la pagina web de Spotify no funciona con el fondo).
   - Sigue saliendo la pantalla negra: reinicia la PC o abre
     otra vez INSTALAR.bat.
-  - No salen videos: revisa tu internet y abre otra vez
-    INSTALAR.bat (instala yt-dlp y FFmpeg).
+  - No salen videos: revisa tu internet. La descarga de los
+    videos HD se vuelve a intentar sola al reiniciar la PC.
 
 ------------------------------------------------------------
 PARA QUITARLO
