@@ -9,12 +9,12 @@ Activa las letras en vivo, el video de la canción, la lista de canciones y los 
 2. Clic derecho al archivo › **Extraer todo**.
 3. Doble clic en **INSTALAR.bat**.
    Si Windows dice "Windows protegió su PC": **Más información › Ejecutar de todas formas**.
-4. Listo. Se instala todo solo (incluso lo de los videos) y arranca con Windows.
+4. Listo en segundos: letras, lista y controles funcionan al instante, y los videos HD se descargan solos en segundo plano (el fondo muestra el avance). Arranca solo con Windows.
 
 ## Qué hace
 
 Corre en tu PC (solo en `localhost`) y le pasa al fondo lo que suena en Spotify.
-Para los videos instala `yt-dlp` y `ffmpeg` con `winget`. No envía tus datos a ningún lado.
+Para los videos descarga en segundo plano `yt-dlp` (GitHub oficial) y `ffmpeg` (versión ligera de gyan.dev) a `%LOCALAPPDATA%\MusicSkin\bin`; si ya los tenías, usa esos. No envía tus datos a ningún lado.
 El código está aquí mismo para que lo revises.
 
 ## Quitarlo
