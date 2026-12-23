@@ -13,6 +13,19 @@ $Root = $PSScriptRoot
 $mutex = New-Object System.Threading.Mutex($false, 'Global\MusicSkinHelper47800')
 if (-not $mutex.WaitOne(0)) { exit }
 
+# small diary in %LOCALAPPDATA%\MusicSkin\helper.log (kept under ~200 KB): why it stopped, if it ever does
+$LogFile = Join-Path $env:LOCALAPPDATA 'MusicSkin\helper.log'
+function Write-Log($m) {
+  try {
+    $null = New-Item -ItemType Directory -Force (Split-Path $LogFile)
+    if ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt 200KB) {
+      $keep = Get-Content -LiteralPath $LogFile -Tail 300 -Encoding UTF8; Set-Content -LiteralPath $LogFile -Value $keep -Encoding UTF8
+    }
+    Add-Content -LiteralPath $LogFile -Value ("{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}" -f (Get-Date), $PID, $m) -Encoding UTF8
+  } catch {}
+}
+Write-Log 'ayudante iniciado'
+
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @"
@@ -184,9 +197,7 @@ try { $WsRoot = (Resolve-Path $WsRoot -ErrorAction Stop).Path } catch { $WsRoot 
 $SelfDir = (Resolve-Path (Join-Path $Root '..')).Path
 $CacheDir = Join-Path $env:LOCALAPPDATA 'MusicSkin\webm'
 $null = New-Item -ItemType Directory -Force $CacheDir
-# Remove expired YouTube URL JSON caches (>24h) and legacy low-quality (non-hq) WebM files on startup
-Get-ChildItem -LiteralPath $CacheDir -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object { ((Get-Date) - $_.LastWriteTime).TotalHours -gt 24 } | Remove-Item -Force -ErrorAction SilentlyContinue
-Get-ChildItem -LiteralPath $CacheDir -Filter '*.webm' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'hq-*' } | Remove-Item -Force -ErrorAction SilentlyContinue
+# (old caches are cleaned in the background once the helper is answering: see Start-Background below)
 # tools installed by INSTALAR (winget) may not be on this process's PATH yet: also look where winget puts them
 function Find-Tool($n) {
   $c = (Get-Command $n -ErrorAction SilentlyContinue).Source; if ($c) { return $c }
@@ -225,6 +236,42 @@ function Get-SetupState {
     if ($s.stage -notin @('done', 'error') -and $age -gt 900) { return $null }   # a download that died long ago
     return @{ stage = "$($s.stage)"; pct = [int]$s.pct; msg = "$($s.msg)" }
   } catch { return $null }
+}
+
+# ── sleep timer (moon menu): runs as its own process so it keeps counting while the wallpaper is paused ──
+$SleepState = Join-Path $env:LOCALAPPDATA 'MusicSkin\sleep.json'
+$SleepJobFile = Join-Path $Root 'sleepjob.ps1'
+function Stop-SleepJob {
+  try {
+    if (Test-Path -LiteralPath $SleepState) {
+      $o = Get-Content -LiteralPath $SleepState -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($o.pid) { Stop-Process -Id ([int]$o.pid) -Force -ErrorAction SilentlyContinue }
+    }
+  } catch {}
+  Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*sleepjob.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  Remove-Item -LiteralPath $SleepState -Force -ErrorAction SilentlyContinue
+}
+function Get-SleepState {
+  try {
+    if (-not (Test-Path -LiteralPath $SleepState)) { return $null }
+    $o = Get-Content -LiteralPath $SleepState -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $o.pid -or -not (Get-Process -Id ([int]$o.pid) -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $SleepState -Force -ErrorAction SilentlyContinue; return $null }
+    $left = if ([long]$o.end -gt 0) { [math]::Max(0, [math]::Ceiling(([long]$o.end - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000)) } else { 0 }
+    return @{ mode = "$($o.mode)"; left = [int]$left }
+  } catch { return $null }
+}
+function Get-SleepDone {
+  # when the timer last finished on its own (shown for a minute, so the wallpaper can say Spotify was paused)
+  try { $f = "$SleepState.done"; if (-not (Test-Path -LiteralPath $f)) { return $null }; $t = [long](Get-Content -LiteralPath $f -Raw); if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $t -gt 60000) { return $null }; return $t } catch { return $null }
+}
+function Set-Sleep($m) {
+  Stop-SleepJob
+  if ($m -notmatch '^(15|30|60|track)$') { return @{ ok = $true; sleep = $null } }
+  if (-not (Test-Path -LiteralPath $SleepJobFile)) { return @{ ok = $false; error = 'no-sleepjob' } }
+  Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$SleepJobFile`"", '-Mode', $m, '-State', "`"$SleepState`"") -WindowStyle Hidden
+  # wait a moment for it to write its state, so the answer already carries the countdown
+  for ($i = 0; $i -lt 40 -and -not (Test-Path -LiteralPath $SleepState); $i++) { Start-Sleep -Milliseconds 100 }
+  return @{ ok = $true; sleep = (Get-SleepState) }
 }
 
 # ── monitors: which wallpaper each one shows, so one monitor's panel can change the other ──
@@ -451,19 +498,60 @@ function Parse-Query([string]$qs) {
   return $h
 }
 
-$listener = New-Object Net.HttpListener
-$listener.Prefixes.Add("http://localhost:$Port/")
-$listener.Start()
+function Open-Listener {
+  $l = New-Object Net.HttpListener
+  $l.Prefixes.Add("http://localhost:$Port/")
+  $l.Start()
+  return $l
+}
+$listener = Open-Listener
+$listenErrors = 0
 
-while ($listener.IsListening) {
-  $ctx = $listener.GetContext()
+# Slow chores run on their own thread once the helper is already answering (they used to add ~8 s to every start:
+# Windows takes ~6 s just to load its scheduled-task tools): the watchdog check and clearing old caches.
+$BgJob = [PowerShell]::Create()
+$null = $BgJob.AddScript({
+  param($root, $cache, $log)
+  function L($m) { try { Add-Content -LiteralPath $log -Value ("{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}" -f (Get-Date), $PID, $m) -Encoding UTF8 } catch {} }
+  try {
+    Get-ChildItem -LiteralPath $cache -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object { ((Get-Date) - $_.LastWriteTime).TotalHours -gt 24 } | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $cache -Filter '*.webm' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'hq-*' } | Remove-Item -Force -ErrorAction SilentlyContinue
+  } catch {}
+  try {
+    $vbs = Join-Path $root 'start-helper.vbs'
+    $tk = Get-ScheduledTask -TaskName 'MusicSkinHelper' -ErrorAction SilentlyContinue
+    $good = $tk -and ($tk.Actions | Where-Object { "$($_.Arguments)" -like "*$vbs*" }) -and ($tk.Triggers | Where-Object { "$($_.Repetition.Interval)" -eq 'PT5M' })
+    if (-not $good) {
+      $me = "$env:USERDOMAIN\$env:USERNAME"
+      $act = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`""
+      $trg = @((New-ScheduledTaskTrigger -AtLogOn -User $me), (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 5)))
+      $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+      $pr = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+      $null = Register-ScheduledTask -TaskName 'MusicSkinHelper' -Action $act -Trigger $trg -Settings $set -Principal $pr -Force
+      L 'vigilante registrado: revisa cada 5 minutos que el ayudante siga encendido'
+    }
+  } catch { L "no se pudo registrar el vigilante: $($_.Exception.Message)" }
+}).AddArgument($Root).AddArgument($CacheDir).AddArgument($LogFile)
+$null = $BgJob.BeginInvoke()
+
+while ($true) {
+  # a failure while waiting (sleep/resume, network stack hiccup…) must not end the helper: reopen and go on
+  try { $ctx = $listener.GetContext(); $listenErrors = 0 }
+  catch {
+    $listenErrors++; Write-Log "esperando peticiones: $($_.Exception.Message)"
+    try { $listener.Close() } catch {}
+    Start-Sleep -Seconds ([math]::Min(30, $listenErrors * 2))
+    try { $listener = Open-Listener } catch { Write-Log "no se pudo reabrir el puerto ${Port}: $($_.Exception.Message)" }
+    continue
+  }
   try {
     $req = $ctx.Request
     if ($req.HttpMethod -eq 'OPTIONS') { Send $ctx 204 'text/plain' ([byte[]]@()); continue }
     $q = Parse-Query $req.Url.Query
     Update-Tools
     switch ($req.Url.AbsolutePath) {
-      '/status' { $st = Get-Status; $su = Get-SetupState; if ($su) { $st.setup = $su }; SendJson $ctx $st }
+      '/status' { $st = Get-Status; $su = Get-SetupState; if ($su) { $st.setup = $su }; $sl = Get-SleepState; if ($sl) { $st.sleep = $sl }; $sd = Get-SleepDone; if ($sd) { $st.sleepDone = $sd }; SendJson $ctx $st }
+      '/sleep'  { SendJson $ctx (Set-Sleep "$($q['m'])") }
       '/monitors' { SendJson $ctx (Get-Monitors $q) }
       '/setwall' { SendJson $ctx (Set-MonitorWall $q) }
       '/cmd'    { SendJson $ctx (Invoke-Cmd $q['a'] $q) }
@@ -490,7 +578,8 @@ while ($listener.IsListening) {
         # Wallpaper Engine blocks the YouTube page inside wallpapers: give it the video stream itself (VP9, plays in WE).
         # yt-dlp runs in the background (~20 s); the wallpaper asks again until the link is ready.
         $id = "$($q['id'])"
-        if (-not $Ytdlp -or $id -notmatch '^[\w-]{11}$') { SendJson $ctx @{ ok = $false; error = 'no-ytdlp' } }
+        if ($id -notmatch '^[\w-]{11}$') { SendJson $ctx @{ ok = $false; error = 'bad-id' } }
+        elseif (-not $Ytdlp) { SendJson $ctx @{ ok = $false; error = 'no-ytdlp' } }
         else {
           $hq = 1440; if ("$($q['h'])" -match '^(1080|1440|2160)$') { $hq = [int]$q['h'] }
           $uf = Join-Path $CacheDir "$id-$hq.json"
@@ -516,7 +605,8 @@ while ($listener.IsListening) {
       '/subs'   {
         # timed lyrics from the song video's own captions, for songs the lyrics database has no timings for
         $id = "$($q['id'])"
-        if (-not $Ytdlp -or $id -notmatch '^[\w-]{11}$') { SendJson $ctx @{ ok = $false; error = 'no-ytdlp' } }
+        if ($id -notmatch '^[\w-]{11}$') { SendJson $ctx @{ ok = $false; error = 'bad-id' } }
+        elseif (-not $Ytdlp) { SendJson $ctx @{ ok = $false; error = 'no-ytdlp' } }
         else {
           $sf = Join-Path $CacheDir "$id.subs.json"
           if (Test-Path -LiteralPath $sf) { $SubJobs.Remove($id); Send $ctx 200 'application/json; charset=utf-8' ([IO.File]::ReadAllBytes($sf)) }
@@ -570,6 +660,7 @@ while ($listener.IsListening) {
       }
     }
   } catch {
+    Write-Log "error en $($ctx.Request.Url.AbsolutePath): $($_.Exception.Message)"
     try { SendJson $ctx @{ ok = $false; error = "$_" } } catch {}
   }
 }
